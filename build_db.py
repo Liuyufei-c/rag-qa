@@ -1,4 +1,10 @@
-"""建库：文档 → 切块 → 本地嵌入 → 存入 chromadb。支持多文档与全量重建。"""
+"""建库：文档 → 切块 → 本地嵌入 → 存入 chromadb + 构建 BM25 索引。
+
+增量索引：每个 chunk 的元数据记录所属文档与内容 MD5 hash，
+重建时 hash 未变的文档直接复用（不重新切块/嵌入），
+hash 变化的只删除旧块重建新块，库里多出的文档（本次没传参）自动删除。
+"""
+import hashlib
 import os
 import sys
 
@@ -7,41 +13,86 @@ import chromadb
 import rag_lib
 
 
+def doc_hash(text):
+    """文档内容 MD5：内容一个字没变 hash 就不变，用来判断是否需要重建。"""
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+
 def main():
+    # Windows 控制台默认 GBK，✓ 等字符可能打印失败；统一按 UTF-8 输出
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
     if len(sys.argv) < 2:
         print('用法：python build_db.py data/文档1.md data/文档2.md ...')
+        print('说明：重复运行同一批文档时，未变化的文档会跳过（增量更新）。')
         return
 
-    # 全量重建：先清空旧集合，避免旧文档的块残留
     db = chromadb.PersistentClient(path="./chroma_db")
-    if "docs" in [c.name for c in db.list_collections()]:
-        db.delete_collection("docs")
-        print("检测到旧数据库，已清空重建")
     collection = db.get_or_create_collection(
         name="docs",
         metadata={"hnsw:space": "cosine"},
     )
 
-    total = 0
+    # 读取库里现状：chunk_id -> (doc_hash, doc_name)
+    existing = collection.get(include=["metadatas"])
+    db_meta = {}
+    for cid, meta in zip(existing["ids"], existing["metadatas"]):
+        meta = meta or {}
+        db_meta[cid] = (meta.get("doc_hash"), meta.get("doc_name"))
+
+    # 载入 BM25 索引（不存在则从空索引开始）
+    bm25 = rag_lib.Bm25.load("bm25_index.json")
+
+    # 读取本次输入的文档
+    input_docs = {}
     for doc_path in sys.argv[1:]:
         with open(doc_path, encoding="utf-8") as f:
-            text = f.read()
-        doc_name = os.path.basename(doc_path)
+            input_docs[os.path.basename(doc_path)] = f.read()
+
+    # ① 删除：库里存在但本次没传入的文档（支持"文档删除"同步）
+    in_db = {meta[1] for meta in db_meta.values() if meta[1]}
+    for name in sorted(in_db - set(input_docs)):
+        stale = [cid for cid, (h, dn) in db_meta.items() if dn == name]
+        collection.delete(ids=stale)
+        bm25.remove_chunks(stale)
+        print(f"[{name}] 本次未传入，已删除库中 {len(stale)} 段")
+
+    # ② 更新/新增：hash 未变 → 跳过；hash 变化 → 删旧建新
+    added = 0
+    reused = 0
+    for name, text in input_docs.items():
+        new_hash = doc_hash(text)
+        old = [cid for cid, (h, dn) in db_meta.items() if dn == name]
+        if old and all(db_meta[c][0] == new_hash for c in old):
+            print(f"[{name}] 内容未变化，跳过（复用 {len(old)} 段）")
+            reused += len(old)
+            continue
+        if old:
+            collection.delete(ids=old)
+            bm25.remove_chunks(old)
+            print(f"[{name}] 内容已变化，删除旧 {len(old)} 段后重建")
 
         chunks = rag_lib.split_text(text)
-        print(f"[{doc_name}] 切成了 {len(chunks)} 段")
-
+        ids = [f"{name}-{i}" for i in range(len(chunks))]
         vectors = rag_lib.embed_texts_local(chunks)
-
-        collection.add(
-            ids=[f"{doc_name}-{i}" for i in range(len(chunks))],
+        # 用 upsert 而不是 add：chromadb 1.5.x 中 add 遇到已存在的 id 时
+        # 不会更新元数据（实测 metadatas 落库为 None），upsert 则正常写入
+        collection.upsert(
+            ids=ids,
             embeddings=vectors,
             documents=chunks,
+            metadatas=[{"doc_name": name, "doc_hash": new_hash}] * len(chunks),
         )
-        total += len(chunks)
+        bm25.add_chunks(ids, chunks, name)
+        added += len(chunks)
+        print(f"[{name}] 切 {len(chunks)} 段并嵌入完成")
 
-    print(f"完成 ✓ 共 {total} 段已存入向量数据库 chroma_db/")
-    print('提示：提问用  python ask_rerank.py "你的问题"')
+    # ③ 保存 BM25 索引
+    bm25.refresh_stats()
+    bm25.save("bm25_index.json")
+
+    print(f"完成 ✓ 新增/更新 {added} 段，复用 {reused} 段，库中共 {collection.count()} 段")
+    print('提示：提问用  python ask_rerank.py "你的问题"；评测用  python eval_retrieval.py')
 
 
 if __name__ == "__main__":

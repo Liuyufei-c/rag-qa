@@ -1,7 +1,9 @@
-"""RAG 核心逻辑：切块、嵌入、检索、精排、生成。"""
+"""RAG 核心逻辑：切块、嵌入、检索（向量 + BM25 混合）、精排、生成。"""
 import json
+import math
 import os
 import re
+from collections import Counter
 
 import numpy as np
 from dotenv import load_dotenv
@@ -154,20 +156,30 @@ def rerank_llm(client, question, candidates, top_k=3):
         temperature=0,
     )
     answer = resp.choices[0].message.content
-    # 优先解析方括号编号列表（如 [2, 0, 5]），解析失败时退回全文字符提取
-    brackets = re.findall(r"\[[\d,\s]+\]", answer)
-    if brackets:
-        answer = brackets[-1]
+    # 解析策略：优先取最后一行里的编号；模型偶尔会输出 [1] [5] [0] 这种
+    # "每行一个编号"的格式漂移（实测出现过），因此把该行所有方括号组
+    # 内的数字按出现顺序展平；最后一行没有编号时退回全文字符提取。
+    last_line = answer.strip().splitlines()[-1] if answer.strip() else ""
+    if re.search(r"\[[\d,\s]+\]", last_line):
+        nums = [int(n) for grp in re.findall(r"\[[\d,\s]+\]", last_line)
+                for n in re.findall(r"\d+", grp)]
+    elif re.search(r"\[[\d,\s]+\]", answer):
+        nums = [int(n) for grp in re.findall(r"\[[\d,\s]+\]", answer)
+                for n in re.findall(r"\d+", grp)]
+    else:
+        nums = [int(n) for n in re.findall(r"\d+", answer)]
+    # 去重 + 越界过滤，保持模型给出的顺序
     picked = []
     seen = set()
-    for num in re.findall(r"\d+", answer):
-        i = int(num)
+    for i in nums:
         if i not in seen and 0 <= i < len(candidates):
             seen.add(i)
             picked.append(i)
     if not picked:
-        # 模型输出异常时保持原始顺序兜底
         picked = list(range(min(top_k, len(candidates))))
+    # 编号不足 top_k 时，用原顺序中未选中的段落补齐（召回兜底，防止丢答案）
+    if len(picked) < top_k:
+        picked += [i for i in range(len(candidates)) if i not in seen][: top_k - len(picked)]
     return [candidates[i] for i in picked[:top_k]]
 
 
@@ -179,3 +191,148 @@ def save_index(index, path):
 def load_index(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# BM25 关键词检索（手写 Okapi BM25，零第三方依赖）与混合检索
+# ---------------------------------------------------------------------------
+
+def tokenize(text):
+    """中文分词（无词典依赖）：英文/数字按词切分，中文按二字组（bigram）切分。
+
+    中文不像英文有天然空格分词，二字组是无词典分词的常用做法：
+    「试用期最长是多久」→ 试用/用期/期最/最长/长是/是多久（"是多久"内滑窗出 是多/多久）。
+    二字组保留了词序信息，BM25 关键词匹配时召回更稳。
+    """
+    text = text.lower()
+    tokens = re.findall(r"[a-z0-9]+", text)  # 英文/数字词
+    for seg in re.findall(r"[一-鿿]+", text):  # 连续汉字段
+        if len(seg) == 1:
+            tokens.append(seg)
+        else:
+            tokens += [seg[i:i + 2] for i in range(len(seg) - 1)]
+    return tokens
+
+
+class Bm25:
+    """手写 Okapi BM25 检索器（k1=1.5, b=0.75）。
+
+    与向量检索互补：向量看整体语义（「离职补偿」和「辞退赔偿」语义相近也能命中），
+    BM25 看精确关键词（问题里出现「年假」就一定能找回含「年假」的段）。
+    索引序列化到 JSON：{chunk_id: {"tokens": [...], "doc": 文档名}}，
+    df / avgdl 等统计量加载时全量重算（O(总词数)，个人知识库毫秒级）。
+    """
+
+    def __init__(self):
+        self.docs = {}  # chunk_id -> {"tokens": [...], "doc": doc_name}
+        self.df = Counter()
+        self.n = 0
+        self.avgdl = 0.0
+
+    def refresh_stats(self):
+        """重算文档频率 df 与平均文档长度 avgdl。"""
+        self.df = Counter()
+        total_len = 0
+        for entry in self.docs.values():
+            for t in set(entry["tokens"]):
+                self.df[t] += 1
+            total_len += len(entry["tokens"])
+        self.n = len(self.docs)
+        self.avgdl = total_len / self.n if self.n else 0.0
+
+    def add_chunks(self, ids, texts, doc_name):
+        for cid, text in zip(ids, texts):
+            self.docs[cid] = {"tokens": tokenize(text), "doc": doc_name}
+
+    def remove_chunks(self, ids):
+        for cid in ids:
+            self.docs.pop(cid, None)
+
+    def score(self, query):
+        """Okapi BM25 打分：返回 {chunk_id: 分数}。
+
+        score(q, d) = Σ idf(t) · f(t,d)·(k1+1) / (f(t,d) + k1·(1-b+b·dl/avgdl))
+        - idf：词越稀有权重越高；f：词频饱和（出现 10 次不会给 10 倍分）；
+        - dl/avgdl：段落越长越稀释，惩罚超长段落。
+        """
+        k1, b = 1.5, 0.75
+        scores = {}
+        for cid, entry in self.docs.items():
+            tf = Counter(entry["tokens"])
+            dl = len(entry["tokens"])
+            s = 0.0
+            for t in set(tokenize(query)):
+                if t not in tf:
+                    continue
+                df_t = self.df.get(t, 0)
+                idf = math.log((self.n - df_t + 0.5) / (df_t + 0.5) + 1)
+                f = tf[t]
+                s += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * dl / self.avgdl))
+            scores[cid] = s
+        return scores
+
+    def score_top(self, query, k):
+        """按分数降序取前 k 个（只保留分数 > 0 的命中段）。"""
+        ranked = sorted(self.score(query).items(), key=lambda x: x[1], reverse=True)
+        return [(cid, s) for cid, s in ranked[:k] if s > 0]
+
+    def save(self, path):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"docs": self.docs}, f, ensure_ascii=False)
+
+    @classmethod
+    def load(cls, path):
+        bm = cls()
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                bm.docs = json.load(f)["docs"]
+        bm.refresh_stats()
+        return bm
+
+
+def rrf_fuse(ranked_lists, k=60):
+    """倒数排名融合（Reciprocal Rank Fusion）：score = Σ 1/(k + rank)，rank 从 1 起。
+
+    向量距离和 BM25 分数不在同一量纲、无法直接相加，RRF 只关心「排名」：
+    两路都排得靠前的段自然获得最高融合分。无需调权重，k=60 是业界常用经验值。
+    ranked_lists 为 [[chunk_id, ...], ...]，返回 [(chunk_id, 融合分), ...] 降序。
+    """
+    fused = {}
+    for ranked in ranked_lists:
+        for rank, cid in enumerate(ranked, start=1):
+            fused[cid] = fused.get(cid, 0.0) + 1.0 / (k + rank)
+    return sorted(fused.items(), key=lambda x: x[1], reverse=True)
+
+
+def hybrid_retrieve(collection, question, top_n=6, bm25_path="bm25_index.json"):
+    """混合检索：稠密向量 + BM25 双路各召回 top_n，RRF 融合后取 top_n。
+
+    返回 [{"id", "text", "score", "doc"}, ...]，score 为 RRF 融合分。
+    """
+    # 路 1：稠密向量（本地嵌入 + chroma HNSW）
+    query_vec = embed_texts_local([question])[0]
+    res = collection.query(query_embeddings=[query_vec], n_results=top_n)
+    dense_ranked = res["ids"][0] if res["ids"] else []
+
+    # 路 2：BM25 关键词
+    bm25 = Bm25.load(bm25_path)
+    sparse_ranked = [cid for cid, _ in bm25.score_top(question, top_n)]
+
+    fused = rrf_fuse([dense_ranked, sparse_ranked])[:top_n]
+
+    # 组装文本与来源：向量结果里已有的直接用，BM25 独有命中再单独查 chroma
+    id2info = {}
+    if res["ids"]:
+        for cid, text, meta in zip(res["ids"][0], res["documents"][0], res["metadatas"][0]):
+            id2info[cid] = (text, (meta or {}).get("doc_name", ""))
+    missing = [cid for cid, _ in fused if cid not in id2info]
+    if missing:
+        got = collection.get(ids=missing)
+        for cid, text, meta in zip(got["ids"], got["documents"], got["metadatas"]):
+            id2info[cid] = (text, (meta or {}).get("doc_name", ""))
+
+    out = []
+    for cid, score in fused:
+        text, doc = id2info.get(cid, ("", ""))
+        out.append({"id": cid, "text": text, "score": round(score, 3), "doc": doc})
+    return out

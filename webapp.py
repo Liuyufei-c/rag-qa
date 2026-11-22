@@ -36,24 +36,22 @@ def ask(payload: dict):
     def event_stream():
         try:
             t0 = time.time()
-            yield sse({"type": "thinking", "text": "正在向量检索…"})
+            yield sse({"type": "thinking", "text": "正在混合检索（向量 + BM25 双路召回）…"})
 
             db = chromadb.PersistentClient(path="./chroma_db")
             collection = db.get_collection(name="docs")
-            query_vec = rag_lib.embed_texts_local([question])[0]
-            result = collection.query(query_embeddings=[query_vec], n_results=6)
-            candidates = list(zip(result["documents"][0], result["distances"][0]))
+            candidates = rag_lib.hybrid_retrieve(collection, question, top_n=6)
             t1 = time.time()
             yield sse({"type": "thinking",
-                       "text": f"✓ 向量检索完成，召回 {len(candidates)} 段候选（{t1 - t0:.2f} 秒）"})
+                       "text": f"✓ 混合检索完成，RRF 融合召回 {len(candidates)} 段候选（{t1 - t0:.2f} 秒）"})
             yield sse({"type": "candidates", "candidates": [
-                {"text": text, "score": round(1 - dist, 3)} for text, dist in candidates
+                {"text": c["text"], "score": c["score"], "doc": c["doc"]} for c in candidates
             ]})
 
             yield sse({"type": "thinking", "text": "正在用 LLM 重排序…"})
             client = rag_lib.get_client()
             hits = rag_lib.rerank_llm(
-                client, question, [(t, 1 - d) for t, d in candidates], top_k=3
+                client, question, [(c["text"], c["score"]) for c in candidates], top_k=3
             )
             t2 = time.time()
             yield sse({"type": "thinking",

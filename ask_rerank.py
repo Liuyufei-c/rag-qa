@@ -1,4 +1,4 @@
-"""两段式检索问答：向量粗筛 top-6 → LLM 精排 top-3 → 生成。"""
+"""两段式检索问答：混合粗筛（向量 + BM25 融合）top-6 → LLM 精排 top-3 → 生成。"""
 import sys
 
 import chromadb
@@ -22,17 +22,17 @@ def main():
         print(e)
         return
 
-    # ① 粗筛：向量检索召回 top-6（宁可多拿不能漏）
-    query_vec = rag_lib.embed_texts_local([question])[0]
-    result = collection.query(query_embeddings=[query_vec], n_results=6)
-    candidates = list(zip(result["documents"][0], result["distances"][0]))
-    print("\n—— ① 粗筛：向量检索的 6 段候选 ——")
-    for i, (text, dist) in enumerate(candidates):
-        print(f"[{i}] 相似度 {1 - dist:.3f}  {text[:60]}...")
+    # ① 粗筛：向量 + BM25 双路召回，RRF 融合取 top-6（宁可多拿不能漏）
+    candidates = rag_lib.hybrid_retrieve(collection, question, top_n=6)
+    print("\n—— ① 粗筛：混合检索的 6 段候选（RRF 融合分）——")
+    for i, c in enumerate(candidates):
+        print(f"[{i}] {c['score']:.3f} [{c['doc']}]  {c['text'][:60]}...")
 
     # ② 精排：LLM 按「能否回答问题」重排，取 top-3
     print("\n—— ② 精排：LLM 重排序后的前 3 ——")
-    hits = rag_lib.rerank_llm(client, question, [(t, 1 - d) for t, d in candidates], top_k=3)
+    hits = rag_lib.rerank_llm(
+        client, question, [(c["text"], c["score"]) for c in candidates], top_k=3
+    )
     for text, score in hits:
         print(f"✓ {text[:60]}...")
 

@@ -1,6 +1,7 @@
 .env
 __pycache__/
 index.json
+bm25_index.json
 chroma_db/
 .model_cache/
 .venv/

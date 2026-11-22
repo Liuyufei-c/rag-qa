@@ -87,7 +87,7 @@
 <body>
 <header>
   <h1>RAG 智能问答系统</h1>
-  <div class="subtitle">向量检索 → 重排序 → 流式生成 · 接口文档 <a href="/docs" target="_blank">/docs</a></div>
+  <div class="subtitle">向量 + BM25 混合检索 → 重排序 → 流式生成 · 接口文档 <a href="/docs" target="_blank">/docs</a></div>
 </header>
 
 <div id="chat">
@@ -153,7 +153,7 @@
     refsDetails.innerHTML = "<summary>参考来源 top-3</summary><div class='refs-body'></div>";
     const candDetails = document.createElement("details");
     candDetails.className = "refs";
-    candDetails.innerHTML = "<summary>粗筛候选 top-6</summary><div class='refs-body'></div>";
+    candDetails.innerHTML = "<summary>混合检索候选 top-6</summary><div class='refs-body'></div>";
     bubble.appendChild(refsDetails);
     bubble.appendChild(candDetails);
 
@@ -183,7 +183,8 @@
       for (const c of chunks) {
         const div = document.createElement("div");
         div.className = "chunk";
-        div.innerHTML = '<span class="badge">相似度 ' + c.score + "</span>" +
+        const docBadge = c.doc ? '<span class="badge">' + c.doc.replace(/</g, "&lt;") + "</span>" : "";
+        div.innerHTML = docBadge + '<span class="badge">相关度 ' + c.score + "</span>" +
           c.text.replace(/</g, "&lt;");
         bodyEl.appendChild(div);
       }
