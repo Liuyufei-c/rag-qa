@@ -12,7 +12,7 @@ app = FastAPI(title="RAG 智能问答")
 
 
 def sse(obj):
-    """把一条消息包装成 SSE 格式（data: {...} 后接空行）。"""
+    """把一条消息包装成 SSE 格式(data: {...} 后接空行)。"""
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
@@ -36,6 +36,17 @@ def ask(payload: dict):
     def event_stream():
         try:
             t0 = time.time()
+            # 入口规则：纯寒暄/身份类问题直接回复，不跑检索和重排（省钱省时）
+            if rag_lib.is_greeting(question):
+                yield sse({"type": "thinking", "text": "识别为问候，无需检索，直接回复"})
+                for ch in rag_lib.GREETING_REPLY:
+                    yield sse({"type": "token", "text": ch})
+                    time.sleep(0.02)
+                t1 = time.time()
+                yield sse({"type": "done", "elapsed": round(t1 - t0, 1),
+                           "gen_elapsed": round(t1 - t0, 1)})
+                return
+
             yield sse({"type": "thinking", "text": "正在混合检索（向量 + BM25 双路召回）…"})
 
             db = chromadb.PersistentClient(path="./chroma_db")
@@ -43,7 +54,7 @@ def ask(payload: dict):
             candidates = rag_lib.hybrid_retrieve(collection, question, top_n=6)
             t1 = time.time()
             yield sse({"type": "thinking",
-                       "text": f"✓ 混合检索完成，RRF 融合召回 {len(candidates)} 段候选（{t1 - t0:.2f} 秒）"})
+                       "text": f"✓ 混合检索完成,RRF 融合召回 {len(candidates)} 段候选（{t1 - t0:.2f} 秒）"})
             yield sse({"type": "candidates", "candidates": [
                 {"text": c["text"], "score": c["score"], "doc": c["doc"]} for c in candidates
             ]})

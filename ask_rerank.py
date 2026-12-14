@@ -12,6 +12,11 @@ def main():
         return
     question = sys.argv[1]
 
+    # 入口规则：纯寒暄/身份类问题直接回复，不跑检索和重排
+    if rag_lib.is_greeting(question):
+        print(rag_lib.GREETING_REPLY)
+        return
+
     db = chromadb.PersistentClient(path="./chroma_db")
     collection = db.get_collection(name="docs")
     print(f"已连接向量数据库，共 {collection.count()} 段")

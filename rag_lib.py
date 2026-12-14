@@ -5,7 +5,6 @@ import os
 import re
 from collections import Counter
 
-import numpy as np
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -13,7 +12,6 @@ load_dotenv()
 
 BASE_URL = "https://open.bigmodel.cn/api/paas/v4/"
 LLM_MODEL = "glm-4-flash"
-EMBED_MODEL = "embedding-3"  # v1~v3 使用的 API 嵌入模型
 LOCAL_EMBED_MODEL = "BAAI/bge-small-zh-v1.5"  # v4+ 使用的本地嵌入模型
 
 
@@ -41,15 +39,6 @@ def split_text(text, chunk_size=500, overlap=50):
     return chunks
 
 
-def embed_texts(client, texts):
-    """调用 API 把文字转为向量（v1~v3 使用，已由 embed_texts_local 取代）。"""
-    vectors = []
-    for text in texts:
-        resp = client.embeddings.create(model=EMBED_MODEL, input=text)
-        vectors.append(resp.data[0].embedding)
-    return vectors
-
-
 _local_embedder = None
 
 
@@ -72,48 +61,50 @@ def embed_texts_local(texts):
     return [vec.tolist() for vec in model.embed(texts)]
 
 
-def cosine_similarity(a, b):
-    """余弦相似度：a·b / (|a|·|b|)，取值 -1~1，越接近 1 越相似。"""
-    a = np.asarray(a)
-    b = np.asarray(b)
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
-
-
-def retrieve(index, query_vec, k=3):
-    """线性扫描找出与问题最相似的 k 段（v1 实现，v2 起由 chromadb 取代）。"""
-    scored = []
-    for i, vec in enumerate(index["vectors"]):
-        score = cosine_similarity(query_vec, vec)
-        scored.append((score, i))
-    scored.sort(reverse=True)
-    return [(index["chunks"][i], score) for score, i in scored[:k]]
-
-
 def build_qa_prompt(question, contexts):
-    """拼接问答提示词；「只根据资料回答」是减少幻觉的关键约束。"""
+    """拼接问答提示词；「只根据资料回答」是减少幻觉的关键约束，身份问候类问题单独放行。"""
     context_text = "\n\n".join(f"[资料{i + 1}] {text}" for i, (text, _) in enumerate(contexts))
     return (
         "你是一个文档问答助手。请只根据下面的资料回答用户的问题；"
-        "如果资料中没有答案，就直说「资料里没有提到」，不要编造。\n\n"
+        "如果资料中没有答案，就直说「资料里没有提到」，不要编造。\n"
+        "例外：问题与资料无关、只是问候寒暄或询问身份（如「你好」「你是谁」）时，"
+        "不必查资料，直接以第一人称介绍自己，例如："
+        "我是基于公司制度文档的智能问答助手，可以回答制度相关问题，"
+        "资料中没有的内容会明确说明。\n\n"
         f"{context_text}\n\n问题：{question}"
     )
 
 
-def ask_llm(client, question, contexts):
-    """基于检索资料生成回答（一次性返回）。"""
-    resp = client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=[
-            {"role": "system", "content": "你是一个严谨的文档问答助手，只根据给定资料回答。"},
-            {"role": "user", "content": build_qa_prompt(question, contexts)},
-        ],
-        temperature=0.3,
-    )
-    return resp.choices[0].message.content
+GREETING_REPLY = (
+    "你好，我是基于公司制度文档的智能问答助手。"
+    "你可以问我休假、加班、薪酬、劳动合同等方面的问题；"
+    "资料中没有的内容我会明确说明，不会编造。"
+)
+
+_GREETING_WORDS = (
+    "你是谁", "你谁", "你哪位", "你叫什么", "介绍一下你", "介绍下你",
+    "你会什么", "你能做什么", "你能干嘛",
+    "你好", "您好", "嗨", "哈喽", "hello", "在吗", "在不在",
+    "早上好", "中午好", "晚上好", "早",
+)
+
+
+def is_greeting(question):
+    """入口规则：纯寒暄/身份类问题（去掉寒暄词后几乎不剩内容）无需检索。
+
+    在 webapp/CLI 入口先拦一道，避免「你是谁」也白跑检索+重排；
+    「你好，请问年假有几天」这类寒暄+提问混在一起的不拦截；
+    规则判漏的会落回正常链路，由生成提示词里的寒暄例外兜底。
+    """
+    rest = question.strip().lower()
+    for w in _GREETING_WORDS:
+        rest = rest.replace(w, "")
+    rest = rest.translate(str.maketrans("", "", "，。！？!?.,~：: "))
+    return len(rest) <= 2
 
 
 def ask_llm_stream(client, question, contexts):
-    """同 ask_llm，但以流式方式逐片段产出（配合 SSE 实现打字机效果）。"""
+    """流式生成：逐片段产出（配合 SSE 实现打字机效果）。"""
     stream = client.chat.completions.create(
         model=LLM_MODEL,
         messages=[
@@ -127,6 +118,14 @@ def ask_llm_stream(client, question, contexts):
         delta = chunk.choices[0].delta.content
         if delta:
             yield delta
+
+
+def ask_llm(client, question, contexts):
+    """一次性生成：把流式输出拼成完整字符串（命令行与评测使用）。
+
+    真正的调用逻辑只存在 ask_llm_stream 一处，这里不做重复配置。
+    """
+    return "".join(ask_llm_stream(client, question, contexts))
 
 
 def rerank_llm(client, question, candidates, top_k=3):
@@ -183,26 +182,16 @@ def rerank_llm(client, question, candidates, top_k=3):
     return [candidates[i] for i in picked[:top_k]]
 
 
-def save_index(index, path):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(index, f, ensure_ascii=False)
-
-
-def load_index(path):
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
 # ---------------------------------------------------------------------------
 # BM25 关键词检索（手写 Okapi BM25，零第三方依赖）与混合检索
 # ---------------------------------------------------------------------------
 
 def tokenize(text):
-    """中文分词（无词典依赖）：英文/数字按词切分，中文按二字组（bigram）切分。
+    """中文分词（无词典依赖）：英文/数字按词切分,中文按二字组(bigram)切分。
 
     中文不像英文有天然空格分词，二字组是无词典分词的常用做法：
     「试用期最长是多久」→ 试用/用期/期最/最长/长是/是多久（"是多久"内滑窗出 是多/多久）。
-    二字组保留了词序信息，BM25 关键词匹配时召回更稳。
+    二字组保留了词序信息,BM25 关键词匹配时召回更稳。
     """
     text = text.lower()
     tokens = re.findall(r"[a-z0-9]+", text)  # 英文/数字词
@@ -215,12 +204,12 @@ def tokenize(text):
 
 
 class Bm25:
-    """手写 Okapi BM25 检索器（k1=1.5, b=0.75）。
+    """手写 Okapi BM25 检索器(k1=1.5, b=0.75)。
 
     与向量检索互补：向量看整体语义（「离职补偿」和「辞退赔偿」语义相近也能命中），
     BM25 看精确关键词（问题里出现「年假」就一定能找回含「年假」的段）。
-    索引序列化到 JSON：{chunk_id: {"tokens": [...], "doc": 文档名}}，
-    df / avgdl 等统计量加载时全量重算（O(总词数)，个人知识库毫秒级）。
+    索引序列化到 JSON:{chunk_id: {"tokens": [...], "doc": 文档名}},
+    df / avgdl 等统计量加载时全量重算(O(总词数)，个人知识库毫秒级）。
     """
 
     def __init__(self):
@@ -252,8 +241,8 @@ class Bm25:
         """Okapi BM25 打分：返回 {chunk_id: 分数}。
 
         score(q, d) = Σ idf(t) · f(t,d)·(k1+1) / (f(t,d) + k1·(1-b+b·dl/avgdl))
-        - idf：词越稀有权重越高；f：词频饱和（出现 10 次不会给 10 倍分）；
-        - dl/avgdl：段落越长越稀释，惩罚超长段落。
+        - idf:词越稀有权重越高f:词频饱和（出现 10 次不会给 10 倍分）；
+        - dl/avgdl:段落越长越稀释，惩罚超长段落。
         """
         k1, b = 1.5, 0.75
         scores = {}
@@ -291,10 +280,10 @@ class Bm25:
 
 
 def rrf_fuse(ranked_lists, k=60):
-    """倒数排名融合（Reciprocal Rank Fusion）：score = Σ 1/(k + rank)，rank 从 1 起。
+    """倒数排名融合(Reciprocal Rank Fusion):score = Σ 1/(k + rank),rank 从 1 起。
 
-    向量距离和 BM25 分数不在同一量纲、无法直接相加，RRF 只关心「排名」：
-    两路都排得靠前的段自然获得最高融合分。无需调权重，k=60 是业界常用经验值。
+    向量距离和 BM25 分数不在同一量纲、无法直接相加,RRF 只关心「排名」：
+    两路都排得靠前的段自然获得最高融合分。无需调权重,k=60 是业界常用经验值。
     ranked_lists 为 [[chunk_id, ...], ...]，返回 [(chunk_id, 融合分), ...] 降序。
     """
     fused = {}
@@ -305,9 +294,9 @@ def rrf_fuse(ranked_lists, k=60):
 
 
 def hybrid_retrieve(collection, question, top_n=6, bm25_path="bm25_index.json"):
-    """混合检索：稠密向量 + BM25 双路各召回 top_n，RRF 融合后取 top_n。
+    """混合检索：稠密向量 + BM25 双路各召回 top_n,RRF 融合后取 top_n。
 
-    返回 [{"id", "text", "score", "doc"}, ...]，score 为 RRF 融合分。
+    返回 [{"id": ..., "text": ..., "score": ..., "doc": ...}, ...]，score 为 RRF 融合分。
     """
     # 路 1：稠密向量（本地嵌入 + chroma HNSW）
     query_vec = embed_texts_local([question])[0]

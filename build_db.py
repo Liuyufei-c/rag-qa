@@ -2,8 +2,10 @@
 
 增量索引：每个 chunk 的元数据记录所属文档与内容 MD5 hash，
 重建时 hash 未变的文档直接复用（不重新切块/嵌入），
-hash 变化的只删除旧块重建新块，库里多出的文档（本次没传参）自动删除。
+hash 变化的只删除旧块重建新块；未传参时自动扫描 data/*.md，
+库中对应文件已删除的文档自动移除。
 """
+import glob
 import hashlib
 import os
 import sys
@@ -23,9 +25,14 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     if len(sys.argv) < 2:
-        print('用法：python build_db.py data/文档1.md data/文档2.md ...')
-        print('说明：重复运行同一批文档时，未变化的文档会跳过（增量更新）。')
-        return
+        # 未传参时自动扫描 data/ 下全部 .md，避免手动列清单遗漏
+        doc_paths = sorted(glob.glob("data/*.md"))
+        if not doc_paths:
+            print("data/ 目录下没有 .md 文件，也未指定文档路径，中止。")
+            return
+        print(f"未指定文档，自动扫描 data/ 目录：共 {len(doc_paths)} 份")
+    else:
+        doc_paths = sys.argv[1:]
 
     db = chromadb.PersistentClient(path="./chroma_db")
     collection = db.get_or_create_collection(
@@ -45,7 +52,7 @@ def main():
 
     # 读取本次输入的文档
     input_docs = {}
-    for doc_path in sys.argv[1:]:
+    for doc_path in doc_paths:
         with open(doc_path, encoding="utf-8") as f:
             input_docs[os.path.basename(doc_path)] = f.read()
 
